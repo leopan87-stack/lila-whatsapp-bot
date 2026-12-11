@@ -34,12 +34,21 @@ button:focus-visible,select:focus-visible,input:focus-visible{outline:3px solid 
 </div>
 <video id="v" playsinline muted hidden></video>
 <div id="panel">
-  <div id="total"><span id="n">0</span><span id="sub">cruzaron<br>entran <b id="in">0</b> · salen <b id="out">0</b></span></div>
+  <div id="total"><span id="n">0</span><span id="sub"><span id="lbl">neto</span><br>entran <b id="in">0</b> · salen <b id="out">0</b></span></div>
   <div id="ctl">
+    <label>Modo
+      <select id="m">
+        <option value="net">Neto (entran − salen)</option>
+        <option value="in">Solo los que entran</option>
+        <option value="out">Solo los que salen</option>
+        <option value="once">Cada animal una vez</option>
+      </select>
+    </label>
     <label>Línea
       <select id="o"><option value="h">horizontal</option><option value="v">vertical</option></select>
     </label>
     <label>Posición <input id="p" type="range" min="10" max="90" value="50"></label>
+    <label>Zona muerta <input id="z" type="range" min="0" max="15" value="4"></label>
     <label>Confianza <input id="t" type="range" min="30" max="90" value="50"></label>
     <label><input type="checkbox" class="k" value="cow" checked> vaca/búfalo</label>
     <label><input type="checkbox" class="k" value="horse"> caballo</label>
@@ -51,24 +60,37 @@ button:focus-visible,select:focus-visible,input:focus-visible{outline:3px solid 
 <script>
 const $=id=>document.getElementById(id);
 const video=$('v'),cv=$('c'),ctx=cv.getContext('2d');
-let model=null,tracks=[],nextId=1,inC=0,outC=0,running=false;
+let model=null,tracks=[],nextId=1,inC=0,outC=0,onceC=0,running=false;
 
-try{const s=JSON.parse(localStorage.getItem('contador')||'null');if(s){inC=s.i||0;outC=s.o||0;}}catch(e){}
-show();
+try{
+  const s=JSON.parse(localStorage.getItem('contador')||'null');
+  if(s){inC=s.i||0;outC=s.o||0;onceC=s.u||0;}
+  const c=JSON.parse(localStorage.getItem('contador-cfg')||'null');
+  if(c){for(const k of ['m','o','p','z','t']){if(c[k]!=null&&$(k))$(k).value=c[k];}}
+}catch(e){}
 
+function saveCfg(){try{const c={};for(const k of ['m','o','p','z','t'])c[k]=$(k).value;localStorage.setItem('contador-cfg',JSON.stringify(c));}catch(e){}}
+['m','o','p','z','t'].forEach(k=>$(k).addEventListener('change',()=>{saveCfg();show();}));
+$('m').addEventListener('change',()=>{tracks.forEach(t=>{t.counted=false;});});
+
+const LBL={net:'neto',in:'entraron',out:'salieron',once:'animales distintos'};
 function show(){
-  $('n').textContent=inC+outC;$('in').textContent=inC;$('out').textContent=outC;
-  try{localStorage.setItem('contador',JSON.stringify({i:inC,o:outC}));}catch(e){}
+  const m=$('m').value;
+  const v=m==='net'?inC-outC:m==='in'?inC:m==='out'?outC:onceC;
+  $('n').textContent=v;$('lbl').textContent=LBL[m];
+  $('in').textContent=inC;$('out').textContent=outC;
+  try{localStorage.setItem('contador',JSON.stringify({i:inC,o:outC,u:onceC}));}catch(e){}
 }
+show();
 function classes(){return [...document.querySelectorAll('.k:checked')].map(k=>k.value);}
 
-$('rs').onclick=()=>{inC=0;outC=0;tracks=[];show();};
+$('rs').onclick=()=>{inC=0;outC=0;onceC=0;tracks.forEach(t=>{t.counted=false;});show();};
 
 $('go').onclick=async()=>{
   if(running){running=false;video.srcObject.getTracks().forEach(t=>t.stop());$('go').textContent='Iniciar cámara';return;}
   $('msg').hidden=false;$('msg').textContent='Abriendo cámara…';
   if(!navigator.mediaDevices||!navigator.mediaDevices.getUserMedia){
-    $('msg').textContent='Este navegador no permite usar la cámara aquí. Descarga el archivo y ábrelo con doble clic en Chrome, no desde la vista previa del chat.';return;
+    $('msg').textContent='Este navegador no permite usar la cámara aquí. Abre el link https en Chrome o Safari, no desde una vista previa.';return;
   }
   try{
     let stream;
@@ -77,10 +99,10 @@ $('go').onclick=async()=>{
     video.srcObject=stream;
     await video.play();
   }catch(e){
-    const why={NotAllowedError:'El permiso de cámara fue bloqueado. Toca el ícono de cámara en la barra de direcciones y elige Permitir, o abre el archivo directamente en Chrome (no en la vista previa del chat).',
-      SecurityError:'El navegador bloqueó la cámara en esta página. Abre el archivo directamente en Chrome (no en la vista previa del chat).',
+    const why={NotAllowedError:'El permiso de cámara fue bloqueado. Toca el ícono de cámara en la barra de direcciones y elige Permitir.',
+      SecurityError:'El navegador bloqueó la cámara en esta página. Ábrela directamente en Chrome o Safari.',
       NotFoundError:'No se encontró ninguna cámara conectada.',
-      NotReadableError:'La cámara está siendo usada por otra aplicación (Zoom, Meet, etc.). Ciérrala e inténtalo de nuevo.'}[e.name];
+      NotReadableError:'La cámara está siendo usada por otra aplicación. Ciérrala e inténtalo de nuevo.'}[e.name];
     $('msg').textContent=(why||'No se pudo abrir la cámara.')+' ['+e.name+']';return;
   }
   if(!model){
@@ -101,29 +123,44 @@ async function loop(){
   requestAnimationFrame(loop);
 }
 
+function lineInfo(){
+  const h=$('o').value==='h',dim=h?cv.height:cv.width;
+  return {h,L:dim*$('p').value/100,m:dim*$('z').value/100};
+}
+
 function update(dets){
   const used=new Set(),maxD=Math.max(cv.width,cv.height)*0.15;
   for(const d of dets){
     const cx=d.bbox[0]+d.bbox[2]/2,cy=d.bbox[1]+d.bbox[3]/2;
     let best=null,bd=1e9;
     for(const t of tracks){if(used.has(t))continue;const k=Math.hypot(t.x-cx,t.y-cy);if(k<bd){bd=k;best=t;}}
-    if(best&&bd<maxD){cross(best,cx,cy);best.x=cx;best.y=cy;best.miss=0;best.box=d.bbox;used.add(best);}
-    else{const t={id:nextId++,x:cx,y:cy,miss:0,box:d.bbox};tracks.push(t);used.add(t);}
+    if(best&&bd<maxD){best.x=cx;best.y=cy;best.miss=0;best.box=d.bbox;used.add(best);check(best);}
+    else{const t={id:nextId++,x:cx,y:cy,miss:0,box:d.bbox,side:null,counted:false};tracks.push(t);used.add(t);check(t);}
   }
   tracks.forEach(t=>{if(!used.has(t))t.miss++;});
-  tracks=tracks.filter(t=>t.miss<15);
+  tracks=tracks.filter(t=>t.miss<20);
 }
 
-function cross(t,cx,cy){
-  const h=$('o').value==='h',L=(h?cv.height:cv.width)*$('p').value/100;
-  const a=(h?t.y:t.x)-L,b=(h?cy:cx)-L;
-  if(a<0&&b>=0)inC++;else if(a>=0&&b<0)outC++;else return;
+// Cuenta solo cuando el animal pasa de un lado de la zona muerta al otro lado.
+function check(t){
+  const {h,L,m}=lineInfo();
+  const d=(h?t.y:t.x)-L;
+  let s=t.side;
+  if(d<-m)s=-1;else if(d>m)s=1;
+  if(t.side===null){t.side=s;return;}
+  if(s===t.side||s===null)return;
+  const entering=(t.side===-1&&s===1);
+  t.side=s;
+  if(entering)inC++;else outC++;
+  if(!t.counted){t.counted=true;onceC++;}
   show();
 }
 
 function draw(){
   ctx.drawImage(video,0,0,cv.width,cv.height);
-  const h=$('o').value==='h',L=(h?cv.height:cv.width)*$('p').value/100;
+  const {h,L,m}=lineInfo();
+  ctx.fillStyle='rgba(242,184,75,.18)';
+  if(h)ctx.fillRect(0,L-m,cv.width,2*m);else ctx.fillRect(L-m,0,2*m,cv.height);
   ctx.lineWidth=4;ctx.strokeStyle='#f2b84b';ctx.setLineDash([18,10]);
   ctx.beginPath();if(h){ctx.moveTo(0,L);ctx.lineTo(cv.width,L);}else{ctx.moveTo(L,0);ctx.lineTo(L,cv.height);}ctx.stroke();ctx.setLineDash([]);
   ctx.lineWidth=3;ctx.strokeStyle='#6fc3d9';ctx.fillStyle='#6fc3d9';ctx.font='bold 22px system-ui';
