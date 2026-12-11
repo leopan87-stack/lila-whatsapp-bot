@@ -1,0 +1,134 @@
+<!DOCTYPE html>
+<html lang="es">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Contador de animales</title>
+<script src="https://cdn.jsdelivr.net/npm/@tensorflow/tfjs@4.22.0"></script>
+<script src="https://cdn.jsdelivr.net/npm/@tensorflow-models/coco-ssd@2.2.3"></script>
+<style>
+:root{--bg:#1f1d1a;--panel:#2a2723;--text:#efe9dc;--mute:#a79f8f;--line:#f2b84b;--box:#6fc3d9}
+*{box-sizing:border-box}
+html,body{height:100%;margin:0}
+body{background:var(--bg);color:var(--text);font-family:system-ui,-apple-system,"Segoe UI",sans-serif;display:flex;flex-direction:column}
+#stage{flex:1;min-height:0;display:flex;justify-content:center;align-items:center;background:#000;position:relative}
+canvas{max-width:100%;max-height:100%}
+#msg{position:absolute;text-align:center;padding:1rem;color:var(--mute);max-width:32rem}
+#panel{background:var(--panel);padding:.75rem 1rem;display:flex;flex-wrap:wrap;gap:1rem;align-items:center;justify-content:space-between;border-top:2px solid var(--line)}
+#total{display:flex;align-items:baseline;gap:.75rem}
+#n{font-size:clamp(3.5rem,12vw,6rem);font-weight:800;line-height:1;font-variant-numeric:tabular-nums}
+#sub{color:var(--mute);font-size:1rem}
+#ctl{display:flex;flex-wrap:wrap;gap:.75rem 1rem;align-items:center;font-size:.9rem}
+label{display:flex;gap:.35rem;align-items:center}
+select,button,input{font:inherit}
+select{background:var(--bg);color:var(--text);border:1px solid var(--mute);border-radius:4px;padding:.25rem}
+button{background:var(--line);color:#1f1d1a;border:0;border-radius:4px;padding:.55rem 1rem;font-weight:700;cursor:pointer}
+button.alt{background:transparent;color:var(--text);border:1px solid var(--mute)}
+button:focus-visible,select:focus-visible,input:focus-visible{outline:3px solid var(--box);outline-offset:2px}
+</style>
+</head>
+<body>
+<div id="stage">
+  <canvas id="c" width="1280" height="720"></canvas>
+  <div id="msg">Presiona <b>Iniciar cámara</b>. La primera vez tarda unos segundos en cargar el modelo y necesita internet.</div>
+</div>
+<video id="v" playsinline muted hidden></video>
+<div id="panel">
+  <div id="total"><span id="n">0</span><span id="sub">cruzaron<br>entran <b id="in">0</b> · salen <b id="out">0</b></span></div>
+  <div id="ctl">
+    <label>Línea
+      <select id="o"><option value="h">horizontal</option><option value="v">vertical</option></select>
+    </label>
+    <label>Posición <input id="p" type="range" min="10" max="90" value="50"></label>
+    <label>Confianza <input id="t" type="range" min="30" max="90" value="50"></label>
+    <label><input type="checkbox" class="k" value="cow" checked> vaca/búfalo</label>
+    <label><input type="checkbox" class="k" value="horse"> caballo</label>
+    <label><input type="checkbox" class="k" value="person"> persona</label>
+    <button id="go">Iniciar cámara</button>
+    <button id="rs" class="alt">Reiniciar conteo</button>
+  </div>
+</div>
+<script>
+const $=id=>document.getElementById(id);
+const video=$('v'),cv=$('c'),ctx=cv.getContext('2d');
+let model=null,tracks=[],nextId=1,inC=0,outC=0,running=false;
+
+try{const s=JSON.parse(localStorage.getItem('contador')||'null');if(s){inC=s.i||0;outC=s.o||0;}}catch(e){}
+show();
+
+function show(){
+  $('n').textContent=inC+outC;$('in').textContent=inC;$('out').textContent=outC;
+  try{localStorage.setItem('contador',JSON.stringify({i:inC,o:outC}));}catch(e){}
+}
+function classes(){return [...document.querySelectorAll('.k:checked')].map(k=>k.value);}
+
+$('rs').onclick=()=>{inC=0;outC=0;tracks=[];show();};
+
+$('go').onclick=async()=>{
+  if(running){running=false;video.srcObject.getTracks().forEach(t=>t.stop());$('go').textContent='Iniciar cámara';return;}
+  $('msg').hidden=false;$('msg').textContent='Abriendo cámara…';
+  if(!navigator.mediaDevices||!navigator.mediaDevices.getUserMedia){
+    $('msg').textContent='Este navegador no permite usar la cámara aquí. Descarga el archivo y ábrelo con doble clic en Chrome, no desde la vista previa del chat.';return;
+  }
+  try{
+    let stream;
+    try{stream=await navigator.mediaDevices.getUserMedia({video:{facingMode:'environment',width:{ideal:1280},height:{ideal:720}},audio:false});}
+    catch(e1){if(e1.name==='NotAllowedError'||e1.name==='SecurityError')throw e1;stream=await navigator.mediaDevices.getUserMedia({video:true,audio:false});}
+    video.srcObject=stream;
+    await video.play();
+  }catch(e){
+    const why={NotAllowedError:'El permiso de cámara fue bloqueado. Toca el ícono de cámara en la barra de direcciones y elige Permitir, o abre el archivo directamente en Chrome (no en la vista previa del chat).',
+      SecurityError:'El navegador bloqueó la cámara en esta página. Abre el archivo directamente en Chrome (no en la vista previa del chat).',
+      NotFoundError:'No se encontró ninguna cámara conectada.',
+      NotReadableError:'La cámara está siendo usada por otra aplicación (Zoom, Meet, etc.). Ciérrala e inténtalo de nuevo.'}[e.name];
+    $('msg').textContent=(why||'No se pudo abrir la cámara.')+' ['+e.name+']';return;
+  }
+  if(!model){
+    $('msg').textContent='Cargando modelo de detección…';
+    try{model=await cocoSsd.load({base:'lite_mobilenet_v2'});}
+    catch(e){$('msg').textContent='No se pudo cargar el modelo. Revisa la conexión a internet.';return;}
+  }
+  $('msg').hidden=true;running=true;$('go').textContent='Detener';loop();
+};
+
+async function loop(){
+  if(!running)return;
+  if(cv.width!==video.videoWidth&&video.videoWidth){cv.width=video.videoWidth;cv.height=video.videoHeight;}
+  const preds=await model.detect(video,25);
+  const ok=classes(),th=$('t').value/100;
+  update(preds.filter(p=>p.score>=th&&ok.includes(p.class)));
+  draw();
+  requestAnimationFrame(loop);
+}
+
+function update(dets){
+  const used=new Set(),maxD=Math.max(cv.width,cv.height)*0.15;
+  for(const d of dets){
+    const cx=d.bbox[0]+d.bbox[2]/2,cy=d.bbox[1]+d.bbox[3]/2;
+    let best=null,bd=1e9;
+    for(const t of tracks){if(used.has(t))continue;const k=Math.hypot(t.x-cx,t.y-cy);if(k<bd){bd=k;best=t;}}
+    if(best&&bd<maxD){cross(best,cx,cy);best.x=cx;best.y=cy;best.miss=0;best.box=d.bbox;used.add(best);}
+    else{const t={id:nextId++,x:cx,y:cy,miss:0,box:d.bbox};tracks.push(t);used.add(t);}
+  }
+  tracks.forEach(t=>{if(!used.has(t))t.miss++;});
+  tracks=tracks.filter(t=>t.miss<15);
+}
+
+function cross(t,cx,cy){
+  const h=$('o').value==='h',L=(h?cv.height:cv.width)*$('p').value/100;
+  const a=(h?t.y:t.x)-L,b=(h?cy:cx)-L;
+  if(a<0&&b>=0)inC++;else if(a>=0&&b<0)outC++;else return;
+  show();
+}
+
+function draw(){
+  ctx.drawImage(video,0,0,cv.width,cv.height);
+  const h=$('o').value==='h',L=(h?cv.height:cv.width)*$('p').value/100;
+  ctx.lineWidth=4;ctx.strokeStyle='#f2b84b';ctx.setLineDash([18,10]);
+  ctx.beginPath();if(h){ctx.moveTo(0,L);ctx.lineTo(cv.width,L);}else{ctx.moveTo(L,0);ctx.lineTo(L,cv.height);}ctx.stroke();ctx.setLineDash([]);
+  ctx.lineWidth=3;ctx.strokeStyle='#6fc3d9';ctx.fillStyle='#6fc3d9';ctx.font='bold 22px system-ui';
+  for(const t of tracks){if(t.miss)continue;const[b0,b1,b2,b3]=t.box;ctx.strokeRect(b0,b1,b2,b3);ctx.fillText('#'+t.id,b0+4,b1-8<14?b1+22:b1-8);}
+}
+</script>
+</body>
+</html>
